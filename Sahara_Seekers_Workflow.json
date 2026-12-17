@@ -1,0 +1,499 @@
+{
+  "name": "Sahara Seekers - Desert Safari Recon Simulator",
+  "nodes": [
+    {
+      "parameters": {},
+      "id": "7d55d18b-cdb2-4c60-aa36-6bf9e587037b",
+      "name": "Start Recon Mission",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        128,
+        -336
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Generate Desert Reserve - builds the full initial simulation state\n// SEED: 0 = original fixed animal start positions; any other number = seeded random animal start positions\n// (random cells that are not a dune, not quicksand, not (0,0) and not shared with another animal).\nconst SEED = 7;\n// SETTINGS: randomMode=false keeps the fixed hazard map; randomMode=true builds a seeded random map.\n// Both can also be overridden per run by passing { randomMode, seed } as input data.\nconst SETTINGS = { randomMode: false, seed: SEED };\n\nconst inp = ($input.first() && $input.first().json) || {};\nlet randomMode = SETTINGS.randomMode;\nif (typeof inp.randomMode === 'boolean') randomMode = inp.randomMode;\nelse if (inp.randomMode === 'true') randomMode = true;\nelse if (inp.randomMode === 'false') randomMode = false;\nconst seedNum = Number(inp.seed);\nconst seed = (inp.seed !== undefined && inp.seed !== null && inp.seed !== '' && Number.isFinite(seedNum)) ? Math.floor(seedNum) : SETTINGS.seed;\n\nconst SIZE = 6;\nconst fmt = (r, c) => '(' + r + ',' + c + ')';\nconst DIRS = [[-1, 0], [1, 0], [0, -1], [0, 1]];\nconst key = (r, c) => r + ',' + c;\n\nconst FIXED_DUNES = [[1, 3], [3, 1], [4, 4]];\nconst FIXED_QUICKSAND = [[2, 2], [3, 4], [5, 1]];\nconst FIXED_ANIMALS = [\n  { name: 'Arabian Oryx', row: 5, col: 5, moves: ['left', 'up'] },\n  { name: 'Sand Gazelle', row: 2, col: 4, moves: ['down', 'up'] },\n  { name: 'Arabian Red Fox', row: 4, col: 2, moves: ['right', 'left'] },\n  { name: 'Houbara Bustard', row: 0, col: 5, moves: ['down', 'down', 'up', 'up'] }\n];\nconst MOVE_NAMES = ['up', 'down', 'left', 'right'];\n\n// Seeded PRNG (mulberry32) - no Math.random, so the same seed always gives the same map\nfunction mulberry32(a) {\n  return function () {\n    a |= 0;\n    a = (a + 0x6D2B79F5) | 0;\n    let t = Math.imul(a ^ (a >>> 15), 1 | a);\n    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;\n    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;\n  };\n}\n\n// Base camp (0,0) and every cell next to it (incl. diagonal) stay hazard-free\nconst isProtected = (r, c) => r <= 1 && c <= 1;\n\n// BFS from (0,0) through non-hazard cells; returns the set of reachable cell keys\nfunction bfsReachable(hazards) {\n  const seen = new Set([key(0, 0)]);\n  const queue = [[0, 0]];\n  while (queue.length) {\n    const cur = queue.shift();\n    for (const d of DIRS) {\n      const nr = cur[0] + d[0];\n      const nc = cur[1] + d[1];\n      if (nr < 0 || nr >= SIZE || nc < 0 || nc >= SIZE) continue;\n      const k = key(nr, nc);\n      if (seen.has(k) || hazards.has(k)) continue;\n      seen.add(k);\n      queue.push([nr, nc]);\n    }\n  }\n  return seen;\n}\n\nlet dunes, quicksand, animals;\nlet attempts = 0;\nif (!randomMode) {\n  dunes = FIXED_DUNES;\n  quicksand = FIXED_QUICKSAND;\n  if (seed === 0) {\n    animals = FIXED_ANIMALS.map(fa => ({ name: fa.name, row: fa.row, col: fa.col, moves: fa.moves.slice() }));\n  } else {\n    const animalRng = mulberry32(seed >>> 0);\n    const blocked = new Set();\n    FIXED_DUNES.forEach(p => blocked.add(key(p[0], p[1])));\n    FIXED_QUICKSAND.forEach(p => blocked.add(key(p[0], p[1])));\n    blocked.add(key(0, 0));\n    animals = FIXED_ANIMALS.map(fa => {\n      const candidates = [];\n      for (let r = 0; r < SIZE; r++) {\n        for (let c = 0; c < SIZE; c++) {\n          if (!blocked.has(key(r, c))) candidates.push([r, c]);\n        }\n      }\n      if (!candidates.length) throw new Error('No free cell left to place ' + fa.name + '.');\n      const pick = candidates[Math.floor(animalRng() * candidates.length)];\n      blocked.add(key(pick[0], pick[1]));\n      return { name: fa.name, row: pick[0], col: pick[1], moves: fa.moves.slice() };\n    });\n  }\n} else {\n  const rng = mulberry32(seed >>> 0);\n  const randInt = n => Math.floor(rng() * n);\n  const MAX_ATTEMPTS = 1000;\n  let ok = false;\n  while (!ok && attempts < MAX_ATTEMPTS) {\n    attempts++;\n    const hazards = new Set();\n    const pickHazardCell = () => {\n      while (true) {\n        const r = randInt(SIZE);\n        const c = randInt(SIZE);\n        if (isProtected(r, c) || hazards.has(key(r, c))) continue;\n        hazards.add(key(r, c));\n        return [r, c];\n      }\n    };\n    const d = [];\n    const q = [];\n    for (let i = 0; i < 3; i++) d.push(pickHazardCell());\n    for (let i = 0; i < 3; i++) q.push(pickHazardCell());\n    const used = new Set();\n    const an = seed === 0\n      ? FIXED_ANIMALS.map(fa => ({ name: fa.name, row: fa.row, col: fa.col, moves: fa.moves.slice() }))\n      : FIXED_ANIMALS.map(fa => {\n      let r, c;\n      do {\n        r = randInt(SIZE);\n        c = randInt(SIZE);\n      } while (hazards.has(key(r, c)) || (r === 0 && c === 0) || used.has(key(r, c)));\n      used.add(key(r, c));\n      const len = 2 + randInt(3);\n      const moves = [];\n      for (let i = 0; i < len; i++) moves.push(MOVE_NAMES[randInt(4)]);\n      return { name: fa.name, row: r, col: c, moves: moves };\n    });\n    const reach = bfsReachable(hazards);\n    if (an.every(a => !hazards.has(key(a.row, a.col)) && reach.has(key(a.row, a.col)))) {\n      ok = true;\n      dunes = d;\n      quicksand = q;\n      animals = an;\n    }\n  }\n  if (!ok) throw new Error('Could not generate a valid random reserve for seed ' + seed + ' after ' + MAX_ATTEMPTS + ' attempts.');\n}\n\nconst isIn = (list, r, c) => list.some(p => p[0] === r && p[1] === c);\n\nconst grid = [];\nfor (let r = 0; r < SIZE; r++) {\n  const row = [];\n  for (let c = 0; c < SIZE; c++) {\n    const softSand = DIRS.some(d => isIn(quicksand, r + d[0], c + d[1]));\n    row.push({\n      row: r,\n      col: c,\n      terrain: c === 5 ? 'loose sand' : 'firm sand',\n      cost: c === 5 ? 2 : 1,\n      dune: isIn(dunes, r, c),\n      quicksand: isIn(quicksand, r, c),\n      softSand: softSand\n    });\n  }\n  grid.push(row);\n}\n\nconst kb = [];\nfor (let r = 0; r < SIZE; r++) {\n  const row = [];\n  for (let c = 0; c < SIZE; c++) row.push('Unknown');\n  kb.push(row);\n}\nkb[0][0] = 'Safe';\n\nconst missionLog = [];\nmissionLog.push('[R0] Desert reserve generated: 6x6 grid, base camp and jeep at (0,0).');\nif (randomMode) {\n  missionLog.push('[R0] Map mode: RANDOM (randomMode=true, seed=' + seed + ', mulberry32). Layout accepted after ' + attempts + ' attempt(s); rerun with the same seed to reproduce it.');\n  missionLog.push('[R0] Generated dunes: ' + dunes.map(p => fmt(p[0], p[1])).join(', ') + ' | generated quicksand: ' + quicksand.map(p => fmt(p[0], p[1])).join(', ') + '.');\n  missionLog.push('[R0] Generated animal starts: ' + animals.map(a => a.name + ' ' + fmt(a.row, a.col) + ' [' + a.moves.join(', ') + ']').join('; ') + '.');\n  missionLog.push('[R0] BFS check passed: every animal is reachable from (0,0) through non-hazard cells.');\n} else {\n  missionLog.push('[R0] Map mode: FIXED hazard layout (randomMode=false).');\n}\nmissionLog.push('[R0] Animal start positions (seed=' + seed + ', ' + (seed === 0 ? 'seed 0 = original FIXED positions' : 'seeded RANDOM placement via mulberry32; rerun with the same seed to reproduce') + '): ' + animals.map(a => a.name + ' ' + fmt(a.row, a.col)).join('; ') + '.');\nmissionLog.push('[R0] Visible steep dunes at ' + dunes.map(p => fmt(p[0], p[1])).join(', ') + '. Hidden quicksand placed (unknown to the agents).');\nmissionLog.push('[R0] Column 5 is loose sand (cost 2); all other cells cost 1.');\nanimals.forEach(a => missionLog.push('[R0] ' + a.name + ' starts at ' + fmt(a.row, a.col) + ' with move list [' + a.moves.join(', ') + '].'));\nmissionLog.push('[R0] Knowledge base initialised: all cells Unknown, (0,0) Safe.');\n\nconst state = {\n  config: {\n    size: SIZE,\n    randomMode: randomMode,\n    seed: seed,\n    baseCamp: [0, 0],\n    dunes: dunes,\n    hiddenQuicksand: quicksand,\n    droneWindows: [[1, 1], [1, 4], [4, 1], [4, 4]],\n    jeepStepsPerRound: 3,\n    maxExtraScansPerRound: 4\n  },\n  grid: grid,\n  animals: animals,\n  jeep: { row: 0, col: 0, route: ['(0,0)'], totalPathCost: 0 },\n  round: 0,\n  maxRounds: 12,\n  kb: kb,\n  percepts: {},\n  animalSightings: {},\n  speciesSeen: [],\n  speciesSpotted: [],\n  scanCount: 0,\n  consecutiveBlocked: 0,\n  aStarHistory: [],\n  animalHistory: [{ round: 0, positions: animals.map(a => ({ name: a.name, pos: fmt(a.row, a.col) })) }],\n  status: 'INIT',\n  blockReason: null,\n  kbGridText: '',\n  missionLog: missionLog\n};\n\nreturn [{ json: { state: state } }];\n"
+      },
+      "id": "4f04fc06-6663-424f-9902-5d7e1edc0565",
+      "name": "Generate Desert Reserve",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        288,
+        -384
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Move Animals - advance the round and move every animal along its repeating move list\nconst state = JSON.parse(JSON.stringify($input.first().json.state));\nconst SIZE = state.config.size;\nconst fmt = (r, c) => '(' + r + ',' + c + ')';\nconst D = { up: [-1, 0], down: [1, 0], left: [0, -1], right: [0, 1] };\n\nstate.round += 1;\nstate.consecutiveBlocked = 0;\nconst R = state.round;\nconst tag = '[R' + R + '] ';\nstate.missionLog.push(tag + '=== Round ' + R + ' begins ===');\n\nfor (const a of state.animals) {\n  const mv = a.moves[(R - 1) % a.moves.length];\n  const nr = a.row + D[mv][0];\n  const nc = a.col + D[mv][1];\n  let reason = null;\n  if (nr < 0 || nr >= SIZE || nc < 0 || nc >= SIZE) reason = 'off the grid';\n  else if (state.grid[nr][nc].dune) reason = 'steep dune';\n  else if (state.grid[nr][nc].quicksand) reason = 'quicksand';\n  if (reason) {\n    state.missionLog.push(tag + a.name + ' skips move \"' + mv + '\" (' + reason + ') and stays at ' + fmt(a.row, a.col) + '.');\n  } else {\n    const from = fmt(a.row, a.col);\n    a.row = nr;\n    a.col = nc;\n    state.missionLog.push(tag + a.name + ' moves ' + mv + ' ' + from + ' → ' + fmt(a.row, a.col) + '.');\n  }\n}\n\nstate.animalHistory.push({ round: R, positions: state.animals.map(a => ({ name: a.name, pos: fmt(a.row, a.col) })) });\n\nreturn [{ json: { state: state } }];\n"
+      },
+      "id": "b5b212b1-271d-4f9c-a38a-8108496fdc6d",
+      "name": "Move Animals",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        464,
+        -336
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Drone Scan & KB Inference - Logical Agent\nconst input = $input.first().json;\nconst state = JSON.parse(JSON.stringify(input.state));\nconst SIZE = state.config.size;\nconst R = state.round;\nconst tag = '[R' + R + '] ';\nconst fmt = (r, c) => '(' + r + ',' + c + ')';\nconst key = (r, c) => r + ',' + c;\nconst DIRS = [[-1, 0], [1, 0], [0, -1], [0, 1]];\nconst kb = state.kb;\nconst log = s => state.missionLog.push(tag + s);\n\nconst neighbours = (r, c) => DIRS\n  .map(d => [r + d[0], c + d[1]])\n  .filter(p => p[0] >= 0 && p[0] < SIZE && p[1] >= 0 && p[1] < SIZE);\n\nif (input.request === 'EXTRA_DRONE_SCAN') {\n  log('Extra drone scan requested by the jeep (' + (input.requestReason || 'blocked') + ').');\n}\n\n// 1. Goal-based window choice: score every 3x3 window centre and scan the best one\n//    score = (never-scanned cells in window x 2) + (unseen species last seen in window x 5)\n//            + (rounds since this window was last scanned x 1)\n//    ties: smallest row, then smallest col\nif (!state.windowLastScan) state.windowLastScan = {};\nconst unseenSighted = state.animals\n  .map(a => a.name)\n  .filter(n => !state.speciesSeen.includes(n) && state.animalSightings[n]);\nconst candidates = [];\nfor (let cr = 1; cr <= SIZE - 2; cr++) {\n  for (let cc = 1; cc <= SIZE - 2; cc++) {\n    let unk = 0;\n    for (let r = cr - 1; r <= cr + 1; r++) for (let c = cc - 1; c <= cc + 1; c++) if (!state.percepts[key(r, c)]) unk += 1;\n    const lastRound = state.windowLastScan[key(cr, cc)];\n    const stale = R - (lastRound === undefined ? 0 : lastRound);\n    const sp = unseenSighted.filter(n => {\n      const s = state.animalSightings[n];\n      return Math.abs(s.row - cr) <= 1 && Math.abs(s.col - cc) <= 1;\n    });\n    candidates.push({ row: cr, col: cc, unknown: unk, species: sp, stale: stale, score: unk * 2 + sp.length * 5 + stale });\n  }\n}\nlog('Drone evaluates ' + candidates.length + ' windows (score = never-scanned x2 + unseen species x5 + staleness x1): ' + candidates.map(w => fmt(w.row, w.col) + '=' + w.score + ' [' + w.unknown + 'N, ' + w.species.length + 'sp, ' + w.stale + 'st]').join('; ') + '.');\nconst ranked = candidates.slice().sort((a, b) => (b.score - a.score) || (a.row - b.row) || (a.col - b.col));\nconst best = ranked[0];\nconst runnerUp = ranked[1];\nconst tied = ranked.filter(w => w.score === best.score);\nconst breakdown = best.unknown + ' never-scanned x2 = ' + (best.unknown * 2) + ' + ' + best.species.length + ' unseen species x5 = ' + (best.species.length * 5) + (best.species.length ? ' (' + best.species.join(', ') + ')' : '') + ' + staleness ' + best.stale;\nlet why;\nif (tied.length > 1) {\n  why = 'tied on score ' + best.score + ' with ' + tied.slice(1).map(w => fmt(w.row, w.col)).join(', ') + ' and won the tie-break (smallest row, then col)';\n} else if (runnerUp) {\n  why = 'highest score ' + best.score + ', beating the next best ' + fmt(runnerUp.row, runnerUp.col) + ' at ' + runnerUp.score;\n} else {\n  why = 'only candidate';\n}\nlog('Drone chooses window ' + fmt(best.row, best.col) + ': ' + breakdown + ' = ' + best.score + '; ' + why + '.');\nconst centre = [best.row, best.col];\nstate.windowLastScan[key(best.row, best.col)] = R;\nstate.scanCount += 1;\nlog('Drone scan #' + state.scanCount + ' over the 3x3 window centred at ' + fmt(centre[0], centre[1]) + '.');\n\nconst soft = [];\nconst clear = [];\nconst duneCells = [];\nconst seenAnimals = [];\nfor (let r = centre[0] - 1; r <= centre[0] + 1; r++) {\n  for (let c = centre[1] - 1; c <= centre[1] + 1; c++) {\n    if (r < 0 || r >= SIZE || c < 0 || c >= SIZE) continue;\n    const cell = state.grid[r][c];\n    state.percepts[key(r, c)] = { softSand: cell.softSand, dune: cell.dune, scannedRound: R };\n    if (cell.dune) duneCells.push(fmt(r, c));\n    if (cell.softSand) soft.push(fmt(r, c)); else clear.push(fmt(r, c));\n    for (const a of state.animals) {\n      if (a.row === r && a.col === c) {\n        state.animalSightings[a.name] = { row: r, col: c, round: R };\n        seenAnimals.push(a.name + ' at ' + fmt(r, c));\n      }\n    }\n  }\n}\nlog('Percepts – Soft Sand: ' + (soft.length ? soft.join(', ') : 'none') + ' | No Soft Sand: ' + (clear.length ? clear.join(', ') : 'none') + ' | Dunes: ' + (duneCells.length ? duneCells.join(', ') : 'none') + '.');\nlog('Animals in window: ' + (seenAnimals.length ? seenAnimals.join(', ') : 'none') + '.');\n\n// 2. Forward-chain the propositional rules over the whole KB until a fixpoint\nconst knownNotQuicksand = s => s === 'Safe' || s === 'Blocked';\nlet changed = true;\nlet pass = 0;\nlet inferences = 0;\nwhile (changed) {\n  changed = false;\n  pass += 1;\n  for (let r = 0; r < SIZE; r++) {\n    for (let c = 0; c < SIZE; c++) {\n      const p = state.percepts[key(r, c)];\n      if (!p) continue;\n      // R3: dunes are Blocked\n      if (p.dune && kb[r][c] !== 'Blocked') {\n        kb[r][c] = 'Blocked';\n        log('R3: Dune seen at ' + fmt(r, c) + ' → ' + fmt(r, c) + ' is Blocked');\n        changed = true;\n        inferences += 1;\n      }\n      // R1: no Soft Sand → every neighbour is Safe\n      if (!p.softSand) {\n        const newly = neighbours(r, c).filter(n => kb[n[0]][n[1]] === 'Unknown' && !(state.percepts[key(n[0], n[1])] || {}).dune);\n        if (newly.length) {\n          newly.forEach(n => { kb[n[0]][n[1]] = 'Safe'; });\n          log('R1: No Soft Sand at ' + fmt(r, c) + ' → ' + newly.map(n => fmt(n[0], n[1])).join(',') + (newly.length === 1 ? ' is Safe' : ' are Safe'));\n          changed = true;\n          inferences += 1;\n        }\n      }\n      // R2: Soft Sand and all neighbours but one known safe → that one is quicksand\n      if (p.softSand) {\n        const open = neighbours(r, c).filter(n => !knownNotQuicksand(kb[n[0]][n[1]]));\n        if (open.length === 1 && kb[open[0][0]][open[0][1]] === 'Unknown') {\n          const t = open[0];\n          kb[t[0]][t[1]] = 'Dangerous (Quicksand)';\n          log('R2: Soft Sand at ' + fmt(r, c) + ' and all other neighbours are Safe/Blocked → ' + fmt(t[0], t[1]) + ' is Dangerous (Quicksand)');\n          changed = true;\n          inferences += 1;\n        }\n      }\n    }\n  }\n}\n\nlet unknown = 0;\nfor (let r = 0; r < SIZE; r++) for (let c = 0; c < SIZE; c++) if (kb[r][c] === 'Unknown') unknown += 1;\nlog('Inference reached a fixpoint after ' + pass + ' pass(es) with ' + inferences + ' new inference(s). R4: ' + unknown + ' cell(s) remain Unknown.');\n\nstate.lastScan = { round: R, centre: fmt(centre[0], centre[1]), softSand: soft, noSoftSand: clear, dunes: duneCells, animals: seenAnimals };\n\n// Snapshot for the visual replay: chosen window, its score and the KB after inference\nif (!state.scanHistory) state.scanHistory = [];\nstate.scanHistory.push({ round: R, scan: state.scanCount, centre: centre, score: best.score, extra: input.request === 'EXTRA_DRONE_SCAN', kb: kb.map(row => row.slice()) });\n\nreturn [{ json: { state: state } }];\n"
+      },
+      "id": "d1204864-08d1-4617-90d6-bc62d3afaedb",
+      "name": "Drone Scan & KB Inference",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        800,
+        -288
+      ]
+    },
+    {
+      "parameters": {
+        "jsCode": "// Jeep A* Planner - Search Agent\nconst state = JSON.parse(JSON.stringify($input.first().json.state));\nconst SIZE = state.config.size;\nconst R = state.round;\nconst tag = '[R' + R + '] ';\nconst fmt = (r, c) => '(' + r + ',' + c + ')';\nconst key = (r, c) => r + ',' + c;\nconst DIRS = [[-1, 0], [1, 0], [0, -1], [0, 1]];\nconst LF = String.fromCharCode(10);\nconst kb = state.kb;\nconst jeep = state.jeep;\nconst log = s => state.missionLog.push(tag + s);\nconst manhattan = (a, b) => Math.abs(a[0] - b[0]) + Math.abs(a[1] - b[1]);\nconst inBounds = (r, c) => r >= 0 && r < SIZE && c >= 0 && c < SIZE;\nconst passable = (r, c) => inBounds(r, c) && kb[r][c] === 'Safe' && !(state.percepts[key(r, c)] || {}).dune;\n\n// Spot every unseen animal in the jeep's cell or next to it (uses true animal positions)\nfunction spot() {\n  const found = [];\n  for (const a of state.animals) {\n    if (state.speciesSeen.includes(a.name)) continue;\n    if (manhattan([jeep.row, jeep.col], [a.row, a.col]) <= 1) {\n      state.speciesSeen.push(a.name);\n      state.speciesSpotted.push({ species: a.name, round: R, animalAt: fmt(a.row, a.col), jeepAt: fmt(jeep.row, jeep.col) });\n      log('SPOTTED: ' + a.name + ' at ' + fmt(a.row, a.col) + ' from the jeep at ' + fmt(jeep.row, jeep.col) + '.');\n      found.push(a.name);\n    }\n  }\n  return found;\n}\n\nfunction aStar(start, goals) {\n  const goalSet = new Set(goals.map(g => key(g[0], g[1])));\n  const h = (r, c) => Math.min.apply(null, goals.map(g => manhattan([r, c], g)));\n  let seq = 0;\n  const open = [{ r: start[0], c: start[1], g: 0, h: h(start[0], start[1]), f: h(start[0], start[1]), seq: seq }];\n  const gBest = {};\n  gBest[key(start[0], start[1])] = 0;\n  const cameFrom = {};\n  const closed = new Set();\n  const expanded = [];\n  while (open.length) {\n    open.sort((a, b) => (a.f - b.f) || (a.h - b.h) || (a.seq - b.seq));\n    const cur = open.shift();\n    const k = key(cur.r, cur.c);\n    if (closed.has(k)) continue;\n    closed.add(k);\n    expanded.push(fmt(cur.r, cur.c) + ' g=' + cur.g + ' h=' + cur.h + ' f=' + cur.f);\n    if (goalSet.has(k)) {\n      const path = [[cur.r, cur.c]];\n      let pk = k;\n      while (cameFrom[pk]) {\n        pk = cameFrom[pk];\n        const parts = pk.split(',').map(Number);\n        path.unshift(parts);\n      }\n      return { found: true, path: path, cost: cur.g, expanded: expanded };\n    }\n    for (const d of DIRS) {\n      const nr = cur.r + d[0];\n      const nc = cur.c + d[1];\n      if (!passable(nr, nc)) continue;\n      const nk = key(nr, nc);\n      if (closed.has(nk)) continue;\n      const ng = cur.g + state.grid[nr][nc].cost;\n      if (gBest[nk] === undefined || ng < gBest[nk]) {\n        gBest[nk] = ng;\n        cameFrom[nk] = k;\n        seq += 1;\n        const nh = h(nr, nc);\n        open.push({ r: nr, c: nc, g: ng, h: nh, f: ng + nh, seq: seq });\n      }\n    }\n  }\n  return { found: false, path: [], cost: null, expanded: expanded };\n}\n\nfunction kbGridText() {\n  const sym = { 'Safe': 'S', 'Dangerous (Quicksand)': 'D', 'Blocked': 'B', 'Unknown': '?' };\n  const lines = ['    0 1 2 3 4 5'];\n  for (let r = 0; r < SIZE; r++) {\n    const cells = [];\n    for (let c = 0; c < SIZE; c++) cells.push(r === jeep.row && c === jeep.col ? 'J' : sym[kb[r][c]]);\n    lines.push(r + ' | ' + cells.join(' '));\n  }\n  return lines.join(LF);\n}\n\nstate.blockReason = null;\nconst startPos = fmt(jeep.row, jeep.col);\nspot();\n\n// Candidate targets: unseen species with a known (drone-reported) position, closest first\nconst order = state.animals.map(a => a.name);\nlet candidates = order\n  .filter(n => !state.speciesSeen.includes(n) && state.animalSightings[n])\n  .map(n => ({ name: n, pos: [state.animalSightings[n].row, state.animalSightings[n].col], seenRound: state.animalSightings[n].round }))\n  .map(t => Object.assign(t, { dist: manhattan([jeep.row, jeep.col], t.pos) }))\n  .sort((a, b) => (a.dist - b.dist) || (order.indexOf(a.name) - order.indexOf(b.name)));\n\nconst attempts = [];\nlet plan = null;\nfor (const t of candidates) {\n  const goals = DIRS.map(d => [t.pos[0] + d[0], t.pos[1] + d[1]]).filter(p => passable(p[0], p[1]));\n  if (goals.some(g => g[0] === jeep.row && g[1] === jeep.col)) {\n    // Jeep already beside the last known position but the animal was not there: the sighting is stale\n    log('Jeep is beside the last known position of ' + t.name + ' ' + fmt(t.pos[0], t.pos[1]) + ' but it has moved on. Sighting discarded.');\n    delete state.animalSightings[t.name];\n    attempts.push({ target: t.name, targetPos: fmt(t.pos[0], t.pos[1]), found: false, note: 'stale sighting discarded', expanded: [], path: [] });\n    continue;\n  }\n  if (!goals.length) {\n    log('Target ' + t.name + ' at ' + fmt(t.pos[0], t.pos[1]) + ' has no Safe neighbouring cell yet.');\n    attempts.push({ target: t.name, targetPos: fmt(t.pos[0], t.pos[1]), found: false, note: 'no Safe cell next to target', expanded: [], path: [] });\n    continue;\n  }\n  const res = aStar([jeep.row, jeep.col], goals);\n  attempts.push({\n    target: t.name,\n    targetPos: fmt(t.pos[0], t.pos[1]),\n    lastSeenRound: t.seenRound,\n    goalCells: goals.map(g => fmt(g[0], g[1])),\n    found: res.found,\n    expanded: res.expanded,\n    path: res.path.map(p => fmt(p[0], p[1])),\n    pathCost: res.cost\n  });\n  log('A* target: ' + t.name + ' last seen at ' + fmt(t.pos[0], t.pos[1]) + ' (round ' + t.seenRound + ', distance ' + t.dist + '). Goals: ' + goals.map(g => fmt(g[0], g[1])).join(', ') + '.');\n  log('A* expanded ' + res.expanded.length + ' node(s): ' + res.expanded.map(e => e.split(' ')[0]).join(' → ') + '.');\n  if (res.found) {\n    log('A* path (cost ' + res.cost + '): ' + res.path.map(p => fmt(p[0], p[1])).join(' → ') + '.');\n    plan = { target: t, path: res.path };\n    break;\n  }\n  log('A* found no path through Safe cells to ' + t.name + '.');\n}\n\n// Drive up to 3 cells along the path, checking for animals after each step\nconst moved = [];\nif (plan) {\n  const steps = plan.path.slice(1, 1 + state.config.jeepStepsPerRound);\n  for (const s of steps) {\n    jeep.row = s[0];\n    jeep.col = s[1];\n    jeep.totalPathCost += state.grid[s[0]][s[1]].cost;\n    jeep.route.push(fmt(s[0], s[1]));\n    moved.push(fmt(s[0], s[1]));\n    spot();\n    if (state.speciesSeen.includes(plan.target.name)) break;\n  }\n  log('Jeep drives ' + (moved.length ? moved.join(' → ') : 'nowhere') + ' and is now at ' + fmt(jeep.row, jeep.col) + ' (route cost so far ' + jeep.totalPathCost + ').');\n}\n\nstate.aStarHistory.push({ round: R, scan: state.scanCount, jeepStart: startPos, attempts: attempts, jeepMoved: moved, jeepEnd: fmt(jeep.row, jeep.col) });\n\n// Decide the mission status\nconst totalSpecies = state.animals.length;\nconst blocked = !plan && state.speciesSeen.length < totalSpecies;\nif (blocked) state.blockReason = candidates.length ? 'no path through Safe cells to any known target' : 'no unseen species with a known position';\n\nif (state.speciesSeen.length === totalSpecies) {\n  state.status = 'COMPLETE';\n} else if (blocked && state.consecutiveBlocked < state.config.maxExtraScansPerRound) {\n  state.consecutiveBlocked += 1;\n  state.status = 'BLOCKED';\n} else if (R >= state.maxRounds) {\n  state.status = 'MAX_ROUNDS';\n} else {\n  if (blocked) log('Still blocked after ' + state.consecutiveBlocked + ' extra scan(s) this round; jeep waits for the next round.');\n  state.status = 'CONTINUE';\n}\nlog('Status: ' + state.status + (state.blockReason && state.status === 'BLOCKED' ? ' (' + state.blockReason + ')' : '') + '. Species seen: ' + state.speciesSeen.length + '/' + totalSpecies + '.');\n\nstate.kbGridText = kbGridText();\n\nif (state.status === 'COMPLETE' || state.status === 'MAX_ROUNDS') {\n  state.report = {\n    totalRounds: R,\n    speciesSeen: state.speciesSpotted,\n    speciesMissing: order.filter(n => !state.speciesSeen.includes(n)),\n    jeepRoute: jeep.route.join(' → '),\n    jeepRouteCells: jeep.route,\n    totalPathCost: jeep.totalPathCost,\n    aStarExpandedByRound: state.aStarHistory.map(h => ({\n      round: h.round,\n      droneScan: h.scan,\n      searches: h.attempts.map(a => ({ target: a.target, targetPos: a.targetPos, found: a.found, note: a.note || null, expandedNodes: a.expanded, path: a.path, pathCost: a.pathCost === undefined ? null : a.pathCost })),\n      jeepMoved: h.jeepMoved\n    })),\n    kbGrid: state.kbGridText,\n    missionLog: state.missionLog\n  };\n}\n\nreturn [{ json: { state: state } }];\n"
+      },
+      "id": "f10399d9-0243-4d76-b6a1-550e2d014199",
+      "name": "Jeep A* Planner",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        960,
+        -288
+      ]
+    },
+    {
+      "parameters": {
+        "rules": {
+          "values": [
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 1
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.state.status }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "COMPLETE"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "COMPLETE"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 1
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.state.status }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "BLOCKED"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "BLOCKED"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 1
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.state.status }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "CONTINUE"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "CONTINUE"
+            },
+            {
+              "conditions": {
+                "options": {
+                  "caseSensitive": true,
+                  "leftValue": "",
+                  "typeValidation": "strict",
+                  "version": 1
+                },
+                "conditions": [
+                  {
+                    "leftValue": "={{ $json.state.status }}",
+                    "operator": {
+                      "type": "string",
+                      "operation": "equals"
+                    },
+                    "rightValue": "MAX_ROUNDS"
+                  }
+                ],
+                "combinator": "and"
+              },
+              "renameOutput": true,
+              "outputKey": "MAX_ROUNDS"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "fc112319-ad67-4cc0-959a-7960856c9306",
+      "name": "Mission Status",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1104,
+        -304
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "rep-1",
+              "name": "missionStatus",
+              "value": "COMPLETE - all 4 species spotted",
+              "type": "string"
+            },
+            {
+              "id": "rep-2",
+              "name": "totalRounds",
+              "value": "={{ $json.state.report.totalRounds }}",
+              "type": "number"
+            },
+            {
+              "id": "rep-3",
+              "name": "speciesSeen",
+              "value": "={{ $json.state.report.speciesSeen }}",
+              "type": "array"
+            },
+            {
+              "id": "rep-4",
+              "name": "speciesMissing",
+              "value": "={{ $json.state.report.speciesMissing }}",
+              "type": "array"
+            },
+            {
+              "id": "rep-5",
+              "name": "jeepRoute",
+              "value": "={{ $json.state.report.jeepRoute }}",
+              "type": "string"
+            },
+            {
+              "id": "rep-6",
+              "name": "totalPathCost",
+              "value": "={{ $json.state.report.totalPathCost }}",
+              "type": "number"
+            },
+            {
+              "id": "rep-7",
+              "name": "aStarExpandedNodesByRound",
+              "value": "={{ $json.state.report.aStarExpandedByRound }}",
+              "type": "array"
+            },
+            {
+              "id": "rep-8",
+              "name": "knowledgeBaseMap",
+              "value": "={{ $json.state.report.kbGrid }}",
+              "type": "string"
+            },
+            {
+              "id": "rep-9",
+              "name": "missionLog",
+              "value": "={{ $json.state.report.missionLog }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "e2e6dc14-7949-448e-9100-382e2a030f29",
+      "name": "Mission Report",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1600,
+        -336
+      ]
+    },
+    {
+      "parameters": {
+        "html": "<!DOCTYPE html>\n<html>\n<head>\n<meta charset=\"utf-8\">\n<title>Desert Safari Recon - Mission Replay</title>\n<style>\nbody { font-family: Arial, Helvetica, sans-serif; background: #fbf3e0; color: #3b2f1e; margin: 24px; }\nh1 { margin: 0 0 6px 0; }\n.sub { margin: 0 0 14px 0; color: #6b5a3e; }\nnav { margin: 0 0 18px 0; }\nnav a { display: inline-block; margin: 2px; padding: 4px 9px; border-radius: 6px; background: #e8d6a8; color: #3b2f1e; text-decoration: none; font-weight: bold; }\nnav a:hover { background: #d9bf7c; }\n.legend span { display: inline-block; margin-right: 14px; }\n.sw { display: inline-block; width: 14px; height: 14px; border-radius: 3px; vertical-align: middle; margin-right: 4px; border: 1px solid #0003; }\n.rounds { display: flex; flex-wrap: wrap; gap: 18px; margin-top: 14px; }\n.round { background: #fffaf0; border: 1px solid #e0cfa3; border-radius: 10px; padding: 12px 14px; box-shadow: 0 2px 6px #0001; }\n.round h2 { font-size: 17px; margin: 0 0 4px 0; }\n.badge { display: inline-block; padding: 2px 8px; border-radius: 10px; font-size: 12px; color: #fff; vertical-align: middle; }\n.b-START { background: #8a7a5c; } .b-CONTINUE { background: #2f7fc1; } .b-BLOCKED { background: #d98b00; } .b-COMPLETE { background: #2e9e4f; } .b-MAX_ROUNDS { background: #c0392b; }\n.meta { font-size: 12px; color: #6b5a3e; margin: 0 0 8px 0; max-width: 330px; }\ntable.grid { border-collapse: separate; border-spacing: 2px; }\ntable.grid th { font-size: 11px; color: #8a7a5c; font-weight: normal; width: 14px; }\ntable.grid td { width: 48px; height: 48px; text-align: center; vertical-align: middle; border-radius: 5px; font-size: 18px; line-height: 20px; box-sizing: border-box; }\ntd.safe { background: #7bc67b; } td.danger { background: #e04b3c; } td.blocked { background: #9c6b3c; } td.unknown { background: #b8b8b8; }\ntd .seen { opacity: 0.35; }\n.foot { font-size: 12px; margin: 8px 0 0 0; max-width: 330px; }\n</style>\n</head>\n<body>\n<h1>🏜️ Desert Safari Recon - Mission Replay</h1>\n{{ (() => {\n  const st = $('Jeep A* Planner').last().json.state;\n  const N = st.config.size;\n  const P = s => String(s).replace(/[()]/g, '').split(',').map(Number);\n  const EMO = { 'Arabian Oryx': '🐐', 'Sand Gazelle': '🦌', 'Arabian Red Fox': '🦊', 'Houbara Bustard': '🐦' };\n  const CLS = { 'Safe': 'safe', 'Dangerous (Quicksand)': 'danger', 'Blocked': 'blocked', 'Unknown': 'unknown' };\n  const scans = st.scanHistory || [];\n  const total = st.round;\n  const statusOf = {};\n  st.missionLog.forEach(l => {\n    const m = l.match(/^.R([0-9]+). Status: ([A-Z_]+)/);\n    if (m) statusOf[m[1]] = m[2];\n  });\n  const mode = st.config.randomMode ? ('random map, seed ' + st.config.seed) : 'fixed map';\n  let html = '<p class=\"sub\">' + mode + ' | ' + total + ' round(s) | final status <b>' + st.status + '</b> | species spotted ' + st.speciesSeen.length + '/' + st.animals.length + ' | jeep route cost ' + st.jeep.totalPathCost + '</p>';\n  html += '<div class=\"legend\"><span><i class=\"sw\" style=\"background:#7bc67b\"></i>Safe</span><span><i class=\"sw\" style=\"background:#e04b3c\"></i>Dangerous (quicksand)</span><span><i class=\"sw\" style=\"background:#9c6b3c\"></i>Blocked dune</span><span><i class=\"sw\" style=\"background:#b8b8b8\"></i>Unknown</span><span><i class=\"sw\" style=\"background:#fff;border:3px solid #ffd400\"></i>Drone scan window</span><span>🚙 Jeep</span><span>🛸 Drone</span><span>🐐 Oryx 🦌 Gazelle 🦊 Fox 🐦 Houbara (faded = already spotted)</span></div>';\n  let nav = '<nav>Jump to round: ';\n  let grids = '';\n  let kb = [];\n  for (let r = 0; r < N; r++) { kb.push([]); for (let c = 0; c < N; c++) kb[r].push(r === 0 && c === 0 ? 'Safe' : 'Unknown'); }\n  let jeep = [0, 0];\n  for (let R = 0; R <= total; R++) {\n    const rs = scans.filter(s => s.round === R);\n    if (rs.length) kb = rs[rs.length - 1].kb;\n    const ah = st.aStarHistory.filter(h => h.round === R);\n    if (ah.length) jeep = P(ah[ah.length - 1].jeepEnd);\n    const anH = st.animalHistory.find(h => h.round === R);\n    const animals = anH ? anH.positions.map(p => ({ name: p.name, pos: P(p.pos) })) : [];\n    const spottedSoFar = st.speciesSpotted.filter(s => s.round <= R).map(s => s.species);\n    const spottedNow = st.speciesSpotted.filter(s => s.round === R).map(s => s.species);\n    const status = R === 0 ? 'START' : (statusOf[R] || 'CONTINUE');\n    const lastScan = rs.length ? rs[rs.length - 1] : null;\n    let t = '<table class=\"grid\"><tr><th></th>';\n    for (let c = 0; c < N; c++) t += '<th>' + c + '</th>';\n    t += '</tr>';\n    for (let r = 0; r < N; r++) {\n      t += '<tr><th>' + r + '</th>';\n      for (let c = 0; c < N; c++) {\n        const cls = CLS[kb[r][c]] || 'unknown';\n        const sh = [];\n        rs.forEach(s => {\n          const cr = s.centre[0];\n          const cc = s.centre[1];\n          if (Math.abs(r - cr) <= 1 && Math.abs(c - cc) <= 1) {\n            if (r === cr - 1) sh.push('inset 0 4px 0 #ffd400');\n            if (r === cr + 1) sh.push('inset 0 -4px 0 #ffd400');\n            if (c === cc - 1) sh.push('inset 4px 0 0 #ffd400');\n            if (c === cc + 1) sh.push('inset -4px 0 0 #ffd400');\n          }\n        });\n        let inner = '';\n        if (jeep[0] === r && jeep[1] === c) inner += '🚙';\n        if (lastScan && lastScan.centre[0] === r && lastScan.centre[1] === c) inner += '🛸';\n        animals.forEach(a => {\n          if (a.pos[0] === r && a.pos[1] === c) inner += '<span class=\"' + (spottedSoFar.includes(a.name) ? 'seen' : '') + '\" title=\"' + a.name + '\">' + (EMO[a.name] || '🐾') + '</span>';\n        });\n        t += '<td class=\"' + cls + '\" title=\"(' + r + ',' + c + ') ' + kb[r][c] + '\"' + (sh.length ? ' style=\"box-shadow:' + sh.join(',') + '\"' : '') + '>' + inner + '</td>';\n      }\n      t += '</tr>';\n    }\n    t += '</table>';\n    const scanText = rs.length ? rs.map(s => 'scan #' + s.scan + ' at (' + s.centre[0] + ',' + s.centre[1] + ') score ' + s.score + (s.extra ? ' (extra)' : '')).join('; ') : 'no drone scan yet';\n    nav += '<a href=\"#round-' + R + '\">' + R + '</a>';\n    grids += '<section class=\"round\" id=\"round-' + R + '\"><h2>Round ' + R + ' <span class=\"badge b-' + status + '\">' + status + '</span></h2><p class=\"meta\">Drone: ' + scanText + '<br>Jeep at (' + jeep[0] + ',' + jeep[1] + ')</p>' + t + '<p class=\"foot\">' + (spottedNow.length ? 'Spotted this round: <b>' + spottedNow.join(', ') + '</b>' : 'No new species spotted') + ' | total ' + spottedSoFar.length + '/' + st.animals.length + '</p></section>';\n  }\n  nav += '</nav>';\n  return html + nav + '<div class=\"rounds\">' + grids + '</div>';\n})() }}\n</body>\n</html>"
+      },
+      "id": "61541800-7bf2-4b00-af24-e823a9d64239",
+      "name": "Mission Replay Map",
+      "type": "n8n-nodes-base.html",
+      "typeVersion": 1.2,
+      "position": [
+        1776,
+        -336
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "req-1",
+              "name": "request",
+              "value": "EXTRA_DRONE_SCAN",
+              "type": "string"
+            },
+            {
+              "id": "req-2",
+              "name": "requestReason",
+              "value": "={{ $json.state.blockReason }}",
+              "type": "string"
+            }
+          ]
+        },
+        "includeOtherFields": true,
+        "options": {}
+      },
+      "id": "bef3002f-4d28-4685-a19c-e4445a127ee7",
+      "name": "Request Extra Drone Scan",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1408,
+        -272
+      ]
+    },
+    {
+      "parameters": {
+        "assignments": {
+          "assignments": [
+            {
+              "id": "abt-1",
+              "name": "missionStatus",
+              "value": "ABORTED - max rounds reached before all species were spotted",
+              "type": "string"
+            },
+            {
+              "id": "abt-2",
+              "name": "totalRounds",
+              "value": "={{ $json.state.report.totalRounds }}",
+              "type": "number"
+            },
+            {
+              "id": "abt-3",
+              "name": "speciesSeen",
+              "value": "={{ $json.state.report.speciesSeen }}",
+              "type": "array"
+            },
+            {
+              "id": "abt-4",
+              "name": "speciesMissing",
+              "value": "={{ $json.state.report.speciesMissing }}",
+              "type": "array"
+            },
+            {
+              "id": "abt-5",
+              "name": "jeepRoute",
+              "value": "={{ $json.state.report.jeepRoute }}",
+              "type": "string"
+            },
+            {
+              "id": "abt-6",
+              "name": "totalPathCost",
+              "value": "={{ $json.state.report.totalPathCost }}",
+              "type": "number"
+            },
+            {
+              "id": "abt-7",
+              "name": "aStarExpandedNodesByRound",
+              "value": "={{ $json.state.report.aStarExpandedByRound }}",
+              "type": "array"
+            },
+            {
+              "id": "abt-8",
+              "name": "knowledgeBaseMap",
+              "value": "={{ $json.state.report.kbGrid }}",
+              "type": "string"
+            },
+            {
+              "id": "abt-9",
+              "name": "missionLog",
+              "value": "={{ $json.state.report.missionLog }}",
+              "type": "array"
+            }
+          ]
+        },
+        "options": {}
+      },
+      "id": "6e3ace23-b93c-40e3-a0fe-38a4ba4d95b6",
+      "name": "Mission Aborted Report",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        1184,
+        0
+      ]
+    }
+  ],
+  "pinData": {},
+  "connections": {
+    "Start Recon Mission": {
+      "main": [
+        [
+          {
+            "node": "Generate Desert Reserve",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Generate Desert Reserve": {
+      "main": [
+        [
+          {
+            "node": "Move Animals",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Move Animals": {
+      "main": [
+        [
+          {
+            "node": "Drone Scan & KB Inference",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Drone Scan & KB Inference": {
+      "main": [
+        [
+          {
+            "node": "Jeep A* Planner",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Jeep A* Planner": {
+      "main": [
+        [
+          {
+            "node": "Mission Status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mission Status": {
+      "main": [
+        [
+          {
+            "node": "Mission Report",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Request Extra Drone Scan",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Move Animals",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mission Aborted Report",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mission Report": {
+      "main": [
+        [
+          {
+            "node": "Mission Replay Map",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Request Extra Drone Scan": {
+      "main": [
+        [
+          {
+            "node": "Drone Scan & KB Inference",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "binaryMode": "separate",
+    "availableInMCP": true
+  },
+  "versionId": "4de01ceb-da88-492c-bacb-a32931da4e1c",
+  "meta": {
+    "instanceId": "99dd5cde30a8aae035e68e9c25c6fd6624ac011508a466a0405773806b9ccbd9"
+  },
+  "nodeGroups": [
+    {
+      "id": "39721909-d10d-4c6c-848a-e9c8a08663f1",
+      "name": "Scout and plan pursuit",
+      "nodeIds": [
+        "d1204864-08d1-4617-90d6-bc62d3afaedb",
+        "f10399d9-0243-4d76-b6a1-550e2d014199",
+        "fc112319-ad67-4cc0-959a-7960856c9306",
+        "bef3002f-4d28-4685-a19c-e4445a127ee7"
+      ],
+      "description": "Each round the drone maps safe sand, the jeep plans a safe route to the nearest animal, then the mission picks what happens next"
+    }
+  ],
+  "id": "NiLH3HUo2Gn1sQVh",
+  "tags": []
+}
