@@ -18,3 +18,7 @@ A **drone** and a **jeep** work together to find four Arabian desert species on 
 
 ## Concepts
 Rational agents (PEAS) · Knowledge-based agents · Propositional inference · A* search · Prompt engineering with n8n's AI builder
+
+Contributors: Maryam Abdul Azeem
+              Youmna Feroz Khan
+              plus one
